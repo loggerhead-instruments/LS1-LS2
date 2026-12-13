@@ -30,13 +30,29 @@
 // The run's counts are kept in EEPROM from byte 1024 (the logger's settings and counts are in
 // bytes 0-37 and are not changed), so a restart resumes the run. Powering up starts a new run.
 //
-// Press UP+DOWN together to stop, as on the logger: the current file is closed with its
-// header updated, the results are saved, and the display says when it is safe to turn off.
+// Buttons. At power-up the settings are shown: SELECT moves to the next setting, UP and DOWN
+// change it, and UP+DOWN together starts the run (when both are released). The settings are
+// kept in EEPROM for the next run. Press UP+DOWN together to stop, as on the logger: the
+// current file is closed with its header updated, the results are saved, and the display says
+// when it is safe to turn off. SELECT then goes back to the settings for another run.
 // During deep sleep the buttons are checked when the board wakes, at least once a minute.
+// A restart during a run (watchdog or card error) skips the settings and resumes the run.
 //
-// Filling a 1 TB card this way takes as long as a deployment. To reach the nearly-full state
-// sooner, set fastFillGB: that much is written back-to-back first, then the test runs as the
-// logger.
+// Two modes:
+// - Logger: one sample rate, file length and sleep, as a deployment.
+// - Sweep: finds the highest sample rate the card records without dropping audio. Each round
+//   steps through 48, 96, 200, 250 and 300 kHz. At each rate it writes two 60 s files one
+//   after the other at recording speed (the second opens while audio keeps arriving, as in
+//   continuous recording), then waits 10 s with the audio stopped before the next rate. The
+//   rounds repeat until the run ends. Dropped audio is counted for each rate; the "clean"
+//   rate is the highest one with no drops in any round and none at any lower rate. The
+//   counts are saved and the display updated between rates, not between the two files.
+//   File names step 300 s per file, so a day folder holds 288 files as in a deployment.
+//
+// Filling a 1 TB card at recording speed takes as long as a deployment. To reach the
+// nearly-full state sooner, set Fast fill: that share of the run is written back-to-back
+// first (no audio timing, so no dropped audio is counted), then the test runs as chosen.
+// In Sweep mode the fast fill writes 300 kHz, 300 s files.
 //
 // Prepare the card the way you want to test it (Windows quick format, SD Card Formatter
 // overwrite, or the SdFat SdFormatter example), then power up the board.
@@ -54,14 +70,52 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
-//*********** Settings: match the deployment being tested ***********
-const unsigned long rec_dur = 300;     // record duration (s)
-const unsigned long rec_int = 10;      // sleep between recordings (s); 0 = continuous
-const float audio_srate = 48000;       // sample rate (Hz)
-const int NCHAN = 2;                   // channels
-const byte sdSleep = 1;                // 1: card off for sleeps of 2 min or more (SD Sleep Power off)
-const float fastFillGB = 0;            // write this many GB back-to-back first, then run as the logger
-const float testGB = 0;                // stop after this many GB in total; 0 = fill the card
+//*********** Settings ***********
+// Chosen on the display before each run and kept in EEPROM. Each setting is a position in
+// one of these lists; cfgDefault is what a board starts with the first time.
+#define MODE_LOGGER 0  // one sample rate, as a deployment
+#define MODE_SWEEP 1   // two short files at each sweep rate, round robin
+#define NRATES 9
+const float rateList[NRATES] = {8000, 16000, 32000, 44100, 48000, 96000, 200000, 250000, 300000};  // as the logger
+#define NDUR 3
+const uint16_t durList[NDUR] = {60, 300, 600};        // file length (s)
+#define NINT 4
+const uint16_t intList[NINT] = {0, 10, 130, 600};     // sleep between files (s); 0 = continuous
+#define NFILL 5
+const uint8_t fillList[NFILL] = {0, 50, 80, 90, 95};  // % of the run written back-to-back first
+#define NSTOP 4
+const uint8_t stopList[NSTOP] = {0, 2, 10, 50};       // stop after this many GB; 0 = fill the card
+
+#define CFG_ADDR 512  // EEPROM; the logger uses bytes 0-37, the run's counts start at 1024
+#define CFG_MAGIC 0x57434631
+struct Config {
+  uint32_t magic;
+  uint8_t mode;
+  uint8_t iRate, nchan, iDur, iInt;  // iRate, iDur, iInt: Logger mode only
+  uint8_t iFill, iStop;
+  uint8_t sdSleep;                   // 1: card off for sleeps of 2 min or more (SD Sleep Power off)
+};
+const Config cfgDefault = {CFG_MAGIC, MODE_LOGGER, 4, 2, 1, 1, 0, 0, 1};  // 48 kHz, 2 ch, 300 s, 10 s sleep
+Config cfg;
+
+// Sweep mode
+#define NSWEEP 5
+const float sweepRates[NSWEEP] = {48000, 96000, 200000, 250000, 300000};
+#define SWEEP_FILES 2          // files at each rate, written one after the other
+#define SWEEP_DUR 60           // file length (s)
+#define SWEEP_GAP_MS 10000     // audio stopped for this long before each rate
+#define SWEEP_NAME_STEP 300    // file names step this many seconds: 288 files in a day folder
+#define SWEEP_FILL_RATE 300000 // fast fill files in Sweep mode
+#define SWEEP_FILL_DUR 300
+
+// Set from cfg when a run starts; in a sweep the rate and file length change for each file
+unsigned long rec_dur;   // record duration (s)
+unsigned long rec_int;   // sleep between recordings (s); 0 = continuous
+float audio_srate;       // sample rate (Hz)
+int NCHAN;               // channels
+byte sdSleep;
+float testGB;            // stop after this many GB in total; 0 = fill the card
+uint32_t nameStep;       // seconds the simulated clock advances per file
 //*******************************************************************
 
 #define NREC 32       // same as LS1-LS2-v4: each write is NREC * 512 = 16384 bytes
@@ -74,7 +128,7 @@ float voltage = 4.0;           // only used in file names
 // Audio the logger can buffer while a write is in progress, per channel: AudioMemory(MQ+10)
 // = 110 blocks of 128 samples, shared by the two queues in stereo. An estimate, used to
 // count how much audio a slow write would have dropped.
-const float bufferSamples = (NCHAN == 2 ? 55 : 100) * 128;
+float bufferSamples;  // (NCHAN == 2 ? 55 : 100) * 128, set in applyConfig()
 
 // Pins, as LS1-LS2-v4
 #define CS1 10
@@ -84,6 +138,7 @@ const float bufferSamples = (NCHAN == 2 ? 55 : 100) * 128;
 const int hydroPowPin = 2;
 const int UP = 4;
 const int DOWN = 3;
+const int SELECT = 8;
 
 #define CPU_RESTART_ADDR (uint32_t *)0xE000ED0C
 #define CPU_RESTART_VAL 0x5FA0004
@@ -128,7 +183,14 @@ uint32_t myID[2];
 unsigned long nbufs_per_file;
 uint32_t writesPerFile;
 uint32_t fileBytes;
-const float samplesPerWrite = NREC * 512 / (2 * NCHAN);  // per channel
+uint32_t bytesPerCluster;
+float samplesPerWrite;  // per channel: NREC * 512 / (2 * NCHAN), set in applyConfig()
+
+// The last file written, for the sweep's counts
+boolean lastFileWritten;
+double lastFileDropped;  // samples
+uint32_t lastFileMaxUs;
+float roundDrop[NSWEEP];  // seconds dropped at each rate in the current round (not kept through a restart)
 
 // Card
 char fsName[8];
@@ -182,13 +244,15 @@ const char *causeName[] = {"", "watchdog", "card error", "software"};
 
 // The run, kept in EEPROM so a restart resumes it
 #define STATE_ADDR 1024
-#define STATE_RUNNING 0x57525431
-#define STATE_DONE 0x57525430
+#define STATE_RUNNING 0x57525433
+#define STATE_DONE 0x57525432
 struct {
   uint32_t magic;
-  time_t t;  // simulated clock for names, folders and timestamps: advances rec_dur + rec_int per file
-  uint32_t filesWritten, filesToWrite;
+  time_t t;  // simulated clock for names, folders and timestamps: advances nameStep per file
+  uint32_t filesWritten;
+  uint32_t budgetClusters, clustersUsed;  // the run ends when the next file does not fit the budget
   uint64_t bytesWritten;
+  uint64_t fillBytes;  // fast fill up to here
   float targetGB;
   uint32_t elapsedSec;
   uint32_t writeCount, slowCount[NSLOW], maxWriteUs;
@@ -199,8 +263,13 @@ struct {
   uint8_t lastWdogStep;
   uint32_t skippedNames;  // file names left by an earlier run or by a restart
   uint32_t sleeps, cardSleeps;
-  double droppedSamples;
+  double droppedSec;
   uint32_t dropWrites;
+  // Sweep: place in the round (rate * SWEEP_FILES + file), rounds done, and counts for each rate
+  uint32_t swStep, rounds;
+  uint32_t swFiles[NSWEEP], swDropFiles[NSWEEP];
+  float swDroppedSec[NSWEEP];
+  uint32_t swMaxMs[NSWEEP];
   uint16_t segMaxMs[NSEG];
   uint32_t segSlow[NSEG];  // writes over 100 ms
   float segMBps[NSEG];
@@ -238,6 +307,9 @@ void setup() {
   EEPROM.get(STATE_ADDR, st);
   boolean resume = restarted && (st.magic == STATE_RUNNING);
   if(!resume) memset(&st, 0, sizeof(st));
+  EEPROM.get(CFG_ADDR, cfg);
+  if(!cfgValid()) cfg = cfgDefault;
+  applyConfig();  // a new run applies it again after the settings menu
   elapsedBase = st.elapsedSec;
   startMillis = millis();
   if(resume){
@@ -266,6 +338,7 @@ void setup() {
   pinMode(LEDGREEN, OUTPUT);
   pinMode(UP, INPUT_PULLUP);
   pinMode(DOWN, INPUT_PULLUP);
+  pinMode(SELECT, INPUT_PULLUP);
   pinMode(hydroPowPin, OUTPUT);
   digitalWrite(hydroPowPin, LOW);  // hydrophone not needed
   pinMode(SDPOW1, OUTPUT);
@@ -294,7 +367,6 @@ void setup() {
   display.setTextSize(1);
   display.setCursor(0, 0);
   display.println("SD Write Test");
-  display.printf("%lus/%lus %.0fkHz %dch\n", rec_dur, rec_int, audio_srate / 1000, NCHAN);
   display.printf("Timeout wr%u cmd%ums\n", SD_WRITE_TIMEOUT, SD_CMD_TIMEOUT);
   if(resume){
     RestartRec &r = st.restartLog[(st.nRestarts - 1) % NLOG];
@@ -304,6 +376,17 @@ void setup() {
   delay(1000);
 
   watchdogStart();
+
+  // A new run: choose the settings, then UP+DOWN to start
+  if(!resume){
+    runMenu();
+    EEPROM.put(CFG_ADDR, cfg);
+    applyConfig();
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println("SD Write Test");
+    display.display();
+  }
 
   // Start the card exactly as manualSettings() in LS1-LS2-v4.
   // After 5 card failures in a row during a deployment, rest for an hour with the card,
@@ -385,20 +468,17 @@ void setup() {
   display.printf("SN %08lX %d/%d\n", cid.psn, cid.mdt_month, 2000 + (cid.mdt_year_high << 4) + cid.mdt_year_low);
   display.display();
 
-  // File size exactly as the logger computes it
-  nbufs_per_file = (long) (ceil(((rec_dur * audio_srate / 256.0) / (float) NREC)) * (float) NREC) * NCHAN;
-  writesPerFile = nbufs_per_file / NREC;
-  fileBytes = 44 + writesPerFile * NREC * 512;
+  bytesPerCluster = sd.vol()->bytesPerCluster();
 
   if(!resume){
-    // Fill the card, keeping the logger's 200 MB margin
-    uint32_t bytesPerCluster = sd.vol()->bytesPerCluster();
-    uint32_t clustersPerFile = (fileBytes + bytesPerCluster - 1) / bytesPerCluster;
+    // The run's budget: the free space less the logger's 200 MB margin, or the Stop after
+    // setting if that is smaller. Files take whole clusters.
     uint32_t marginClusters = 200000000UL / bytesPerCluster;
-    st.filesToWrite = ((uint32_t) volFree > marginClusters) ? ((uint32_t) volFree - marginClusters) / clustersPerFile : 0;
-    if(testGB > 0 && st.filesToWrite > testGB * 1e9 / fileBytes) st.filesToWrite = testGB * 1e9 / fileBytes;
-    st.targetGB = (float) st.filesToWrite * fileBytes / 1e9;
-    if(st.filesToWrite == 0) halt("Card full");
+    st.budgetClusters = ((uint32_t) volFree > marginClusters) ? (uint32_t) volFree - marginClusters : 0;
+    if(testGB > 0 && st.budgetClusters > testGB * 1e9 / bytesPerCluster) st.budgetClusters = testGB * 1e9 / bytesPerCluster;
+    st.targetGB = (float) st.budgetClusters * bytesPerCluster / 1e9;
+    st.fillBytes = (uint64_t) ((double) st.budgetClusters * bytesPerCluster * fillList[cfg.iFill] / 100.0);
+    if(st.budgetClusters == 0) halt("Card full");
 
     // An earlier run on this card used the same simulated dates: start a year later so the
     // file names do not clash (open with O_EXCL fails on an existing name)
@@ -407,16 +487,18 @@ void setup() {
     while(sd.exists(folderName(st.t))) st.t += 366UL * 86400;
   }
 
-  makeHeader();
+  nextFileParams();
   for(unsigned int i = 0; i < sizeof(buffer); i++) buffer[i] = random(256);  // stand-in for audio
   SdFile::dateTimeCallback(file_date_time);
 
   Serial.println();
   Serial.printf("SD write test: %s, %lu KB clusters, %.1f GB card, %c%c%c%c%c SN %08lX\n",
     fsName, clusterKB, cardGB, cid.pnm[0], cid.pnm[1], cid.pnm[2], cid.pnm[3], cid.pnm[4], cid.psn);
-  Serial.printf("%lu files of %lu bytes (%.1f GB), %lu writes of %d bytes each, fast fill %.0f GB%s\n",
-    st.filesToWrite, fileBytes, st.targetGB, writesPerFile, NREC * 512, fastFillGB, resume ? ", resumed" : "");
-  Serial.println("file,GB,mode,open_ms,close_ms,max_write_ms,dropped_ms,write_errors,card_restarts,close_errors");
+  printSettings(Serial);
+  Serial.println();
+  Serial.printf("Run of %.1f GB, the first %.1f GB as fast fill, writes of %d bytes%s\n",
+    st.targetGB, st.fillBytes / 1e9, NREC * 512, resume ? ", resumed" : "");
+  Serial.println("file,GB,mode,kHz,open_ms,close_ms,max_write_ms,dropped_ms,write_errors,card_restarts,close_errors");
 
   delay(3000);
   watchdogRefresh();
@@ -433,10 +515,22 @@ void setup() {
 }
 
 void loop() {
-  if(finished) return;
+  if(finished){
+    // SELECT: back to the settings for another run. The run is marked done, so the restart
+    // starts a new one.
+    if(digitalRead(SELECT) == 0){
+      delay(50);
+      while(digitalRead(SELECT) == 0);
+      cardOff();
+      delay(500);
+      CPU_RESTART
+    }
+    return;
+  }
   watchdogRefresh();
   if(stopPressed()) stopped = true;
-  if(stopped || st.filesWritten >= st.filesToWrite){
+  nextFileParams();
+  if(stopped || st.clustersUsed + clustersFor(fileBytes) > st.budgetClusters){
     finished = true;
     endSegment();
     st.magic = STATE_DONE;  // a restart from here starts a new run
@@ -449,7 +543,12 @@ void loop() {
   }
 
   if(filling()){
-    writeFile(false);  // back-to-back, no audio timing
+    writeFile(false, true);  // back-to-back, no audio timing
+    return;
+  }
+
+  if(cfg.mode == MODE_SWEEP){
+    sweepFile();
     return;
   }
 
@@ -463,7 +562,7 @@ void loop() {
     if(stopped) return;
     nextStartMs += (rec_dur + rec_int) * 1000;  // startTime = stopTime + rec_int
   }
-  writeFile(true);
+  writeFile(true, true);
   if(rec_int > 0 && !stopped){
     delay(100);  // stopRecording()
     sleepUntilStart();
@@ -471,7 +570,223 @@ void loop() {
 }
 
 boolean filling(){
-  return st.bytesWritten < fastFillGB * 1e9;
+  return st.bytesWritten < st.fillBytes;
+}
+
+uint32_t clustersFor(uint32_t bytes){
+  return (bytes + bytesPerCluster - 1) / bytesPerCluster;
+}
+
+// Sample rate and file length for the next file; the file size exactly as the logger computes it
+void setFileParams(float rate, unsigned long dur){
+  audio_srate = rate;
+  rec_dur = dur;
+  nbufs_per_file = (long) (ceil(((rec_dur * audio_srate / 256.0) / (float) NREC)) * (float) NREC) * NCHAN;
+  writesPerFile = nbufs_per_file / NREC;
+  fileBytes = 44 + writesPerFile * NREC * 512;
+  makeHeader();
+}
+
+// In Logger mode every file is the same. In Sweep mode the fast fill writes long files at the
+// top rate, then each file takes the rate of its place in the round.
+void nextFileParams(){
+  if(cfg.mode != MODE_SWEEP) return;
+  if(filling()) setFileParams(SWEEP_FILL_RATE, SWEEP_FILL_DUR);
+  else setFileParams(sweepRates[st.swStep / SWEEP_FILES], SWEEP_DUR);
+}
+
+boolean cfgValid(){
+  return cfg.magic == CFG_MAGIC && cfg.mode <= MODE_SWEEP && cfg.iRate < NRATES && (cfg.nchan == 1 || cfg.nchan == 2)
+    && cfg.iDur < NDUR && cfg.iInt < NINT && cfg.iFill < NFILL && cfg.iStop < NSTOP && cfg.sdSleep <= 1;
+}
+
+void applyConfig(){
+  NCHAN = cfg.nchan;
+  bufferSamples = (NCHAN == 2 ? 55 : 100) * 128;
+  samplesPerWrite = NREC * 512 / (2 * NCHAN);
+  testGB = stopList[cfg.iStop];
+  if(cfg.mode == MODE_SWEEP){
+    rec_int = 0;  // the files at one rate follow each other, as continuous recording
+    sdSleep = 0;
+    nameStep = SWEEP_NAME_STEP;
+    setFileParams(sweepRates[0], SWEEP_DUR);
+  }
+  else{
+    rec_int = intList[cfg.iInt];
+    sdSleep = cfg.sdSleep;
+    setFileParams(rateList[cfg.iRate], durList[cfg.iDur]);
+    nameStep = rec_dur + rec_int;
+  }
+}
+
+void printSettings(Print &p){
+  if(cfg.mode == MODE_SWEEP){
+    p.printf("Sweep: %d files of %d s at", SWEEP_FILES, SWEEP_DUR);
+    for(int i = 0; i < NSWEEP; i++) p.printf(" %.0f", sweepRates[i] / 1000);
+    p.printf(" kHz, %d s between rates, %d ch", SWEEP_GAP_MS / 1000, NCHAN);
+  }
+  else{
+    p.printf("Logger: rec %u s, sleep %lu s, %.0f Hz, %d ch, card off in sleeps of %d s or more: %s",
+      durList[cfg.iDur], rec_int, rateList[cfg.iRate], NCHAN, SD_SLEEP_SECONDS, sdSleep ? "yes" : "no");
+  }
+  p.printf(", fast fill %u%% first, ", fillList[cfg.iFill]);
+  if(testGB > 0) p.printf("stop after %.0f GB", testGB);
+  else p.print("until the card is full");
+}
+
+//*********** Settings menu ***********
+enum { M_MODE, M_RATE, M_CHAN, M_DUR, M_INT, M_FILL, M_STOP, M_SDSLEEP, M_COUNT };
+const char *menuName[M_COUNT] = {"Mode", "Rate", "Channels", "File", "Sleep", "Fast fill", "Stop after", "SD Sleep"};
+
+// The settings shown: a sweep sets its own rate, file length and gap, and does not sleep
+int menuItems(int *items){
+  int n = 0;
+  for(int i = 0; i < M_COUNT; i++){
+    if(cfg.mode == MODE_SWEEP && (i == M_RATE || i == M_DUR || i == M_INT || i == M_SDSLEEP)) continue;
+    items[n++] = i;
+  }
+  return n;
+}
+
+void menuValue(int item, char *s){
+  switch(item){
+    case M_MODE: strcpy(s, cfg.mode == MODE_SWEEP ? "Sweep" : "Logger"); break;
+    case M_RATE: sprintf(s, "%.1f kHz", rateList[cfg.iRate] / 1000); break;
+    case M_CHAN: sprintf(s, "%d", cfg.nchan); break;
+    case M_DUR: sprintf(s, "%u s", durList[cfg.iDur]); break;
+    case M_INT:
+      if(intList[cfg.iInt]) sprintf(s, "%u s", intList[cfg.iInt]);
+      else strcpy(s, "none");
+      break;
+    case M_FILL: sprintf(s, "%u%%", fillList[cfg.iFill]); break;
+    case M_STOP:
+      if(stopList[cfg.iStop]) sprintf(s, "%u GB", stopList[cfg.iStop]);
+      else strcpy(s, "card full");
+      break;
+    case M_SDSLEEP: strcpy(s, cfg.sdSleep ? "Power off" : "On"); break;
+  }
+}
+
+void menuChange(int item, int d){
+  switch(item){
+    case M_MODE: cfg.mode = (cfg.mode == MODE_SWEEP) ? MODE_LOGGER : MODE_SWEEP; break;
+    case M_RATE: cfg.iRate = (cfg.iRate + NRATES + d) % NRATES; break;
+    case M_CHAN: cfg.nchan = (cfg.nchan == 1) ? 2 : 1; break;
+    case M_DUR: cfg.iDur = (cfg.iDur + NDUR + d) % NDUR; break;
+    case M_INT: cfg.iInt = (cfg.iInt + NINT + d) % NINT; break;
+    case M_FILL: cfg.iFill = (cfg.iFill + NFILL + d) % NFILL; break;
+    case M_STOP: cfg.iStop = (cfg.iStop + NSTOP + d) % NSTOP; break;
+    case M_SDSLEEP: cfg.sdSleep = !cfg.sdSleep; break;
+  }
+}
+
+void drawMenu(int sel){
+  int items[M_COUNT];
+  int n = menuItems(items);
+  char value[16];
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  int first = (sel > 6) ? sel - 6 : 0;  // 7 rows of settings; the list moves up if there are more
+  for(int i = first; i < n && i < first + 7; i++){
+    menuValue(items[i], value);
+    display.printf("%c%-10s %s\n", i == sel ? '>' : ' ', menuName[items[i]], value);
+  }
+  display.setCursor(0, 56);
+  display.print("UP+DN start  SEL next");
+  display.display();
+}
+
+// SELECT: next setting. UP or DOWN: change it. UP+DOWN: start. A press acts when the buttons
+// are released, so pressing UP and DOWN a moment apart does not also change a setting, and the
+// press that starts the run cannot stop it.
+void runMenu(){
+  int sel = 0;         // place in the list of settings shown
+  uint8_t held = 0;    // buttons seen during this press: 1 UP, 2 DOWN, 4 SELECT
+  boolean both = false;
+  drawMenu(sel);
+  while(1){
+    watchdogRefresh();
+    uint8_t now = (digitalRead(UP) == 0 ? 1 : 0) | (digitalRead(DOWN) == 0 ? 2 : 0) | (digitalRead(SELECT) == 0 ? 4 : 0);
+    if(now){
+      held |= now;
+      if((now & 3) == 3) both = true;
+    }
+    else if(held){
+      if(both) return;
+      int items[M_COUNT];
+      int n = menuItems(items);
+      if(held == 4) sel = (sel + 1) % n;
+      else if(held == 1) menuChange(items[sel], 1);
+      else if(held == 2) menuChange(items[sel], -1);
+      if(sel >= menuItems(items)) sel = 0;
+      held = 0;
+      drawMenu(sel);
+      delay(50);
+    }
+    delay(20);
+  }
+}
+
+//*********** Sweep ***********
+// One file of the round. Before the first file at each rate the audio is stopped for
+// SWEEP_GAP_MS, so the buffer starts empty; the second follows the first as in continuous
+// recording. Counts are saved and shown after the last file at a rate.
+void sweepFile(){
+  int ir = st.swStep / SWEEP_FILES;
+  if(st.swStep % SWEEP_FILES == 0){
+    audioRunning = false;
+    setStep(STEP_WAIT);
+    uint32_t t0 = millis();
+    while(millis() - t0 < SWEEP_GAP_MS){
+      watchdogRefresh();
+      if(stopPressed()){
+        stopped = true;
+        return;
+      }
+      asm("wfi");
+    }
+  }
+
+  writeFile(true, false);
+  if(!lastFileWritten) return;  // stopped, or the name was already on the card
+
+  float sec = lastFileDropped / audio_srate;
+  st.swFiles[ir]++;
+  if(lastFileDropped > 0) st.swDropFiles[ir]++;
+  st.swDroppedSec[ir] += sec;
+  roundDrop[ir] += sec;
+  if(lastFileMaxUs / 1000 > st.swMaxMs[ir]) st.swMaxMs[ir] = lastFileMaxUs / 1000;
+
+  st.swStep++;
+  if(st.swStep >= NSWEEP * SWEEP_FILES){
+    st.swStep = 0;
+    st.rounds++;
+    int roundClean = -1;
+    for(int i = 0; i < NSWEEP && roundDrop[i] == 0; i++) roundClean = i;
+    Serial.printf("Round %lu dropped s:", st.rounds);
+    for(int i = 0; i < NSWEEP; i++) Serial.printf(" %.0fk %.3f", sweepRates[i] / 1000, roundDrop[i]);
+    Serial.print("; clean to ");
+    printCleanRate(Serial, roundClean);
+    Serial.print(" this round, ");
+    printCleanRate(Serial, cleanIndex());
+    Serial.println(" in the whole run");
+    for(int i = 0; i < NSWEEP; i++) roundDrop[i] = 0;
+  }
+  if(st.swStep % SWEEP_FILES == 0) fileHousekeeping(true);
+}
+
+// The highest sweep rate with no dropped audio in the run so far and none at any lower rate;
+// -1 if the lowest rate has drops or nothing has been written yet
+int cleanIndex(){
+  int c = -1;
+  for(int i = 0; i < NSWEEP && st.swFiles[i] > 0 && st.swDropFiles[i] == 0; i++) c = i;
+  return c;
+}
+
+void printCleanRate(Print &p, int i){
+  if(i < 0) p.print("no rate");
+  else p.printf("%.0f kHz", sweepRates[i] / 1000);
 }
 
 boolean stopPressed(){
@@ -490,7 +805,10 @@ char *fileName(time_t when){
 
 // One file, as FileInit(), continueRecording() and the file close do it.
 // paced: each write waits until that much audio would have arrived.
-void writeFile(boolean paced){
+// housekeeping: check the twentieth, save the counts and (when the logger would) update the
+// display after the file. The sweep leaves these until both files at a rate are written.
+void writeFile(boolean paced, boolean housekeeping){
+  lastFileWritten = false;
   // a folder for each day, as FileInit()
   long today = year(st.t) * 10000L + month(st.t) * 100 + day(st.t);
   if (folderDate != today){
@@ -507,7 +825,7 @@ void writeFile(boolean paced){
   if(!file.open(filename, O_WRITE | O_CREAT | O_EXCL)){
     setStep(STEP_EXISTS);
     if(sd.exists(filename)){  // left by an earlier run or a restart, not a card error
-      st.t += rec_dur + rec_int;  // next file name
+      st.t += nameStep;  // next file name
       st.skippedNames++;
       saveState();
       return;
@@ -526,7 +844,7 @@ void writeFile(boolean paced){
       if(!opened) delay(10);
     }
     if(!opened){
-      st.t += rec_dur + rec_int;
+      st.t += nameStep;
       resetFunc();
     }
   }
@@ -572,7 +890,7 @@ void writeFile(boolean paced){
     if(n != NREC*512){
       st.writeErrors++;
       Serial.printf("write failed %s write %lu after %lu ms\n", filename, w, us / 1000);
-      st.t += rec_dur + rec_int;
+      st.t += nameStep;
       resetFunc();  // as the logger: restart with the card power cycled, then resume
     }
     st.bytesWritten += NREC*512;
@@ -601,11 +919,21 @@ void writeFile(boolean paced){
 
   st.filesWritten++;
   st.bytesWritten += 44;
-  st.t += rec_dur + rec_int;
+  st.clustersUsed += clustersFor(fileBytes);
+  st.t += nameStep;
+  lastFileWritten = true;
+  lastFileDropped = fileDropped;
+  lastFileMaxUs = fileMaxUs;
 
-  Serial.printf("%lu,%.3f,%s,%lu,%lu,%lu,%.0f,%lu,%lu,%lu\n", st.filesWritten, st.bytesWritten / 1e9, paced ? "logger" : "fill",
+  Serial.printf("%lu,%.3f,%s,%.1f,%lu,%lu,%lu,%.0f,%lu,%lu,%lu\n", st.filesWritten, st.bytesWritten / 1e9,
+    !paced ? "fill" : (cfg.mode == MODE_SWEEP ? "sweep" : "logger"), audio_srate / 1000,
     openMs, closeMs, fileMaxUs / 1000, fileDropped * 1000 / audio_srate, st.writeErrors, st.sdRestarts, st.closeErrors);
 
+  if(housekeeping) fileHousekeeping(!paced || rec_int == 0);  // duty cycle shows the display in standby
+}
+
+// Between files: results file at each twentieth of the run, counts to EEPROM, display
+void fileHousekeeping(boolean show){
   int newSeg = (int) (st.bytesWritten / 1e9 * NSEG / st.targetGB);
   if(newSeg != st.seg && newSeg < NSEG){
     endSegment();
@@ -613,7 +941,7 @@ void writeFile(boolean paced){
     writeResults();
   }
   saveState();
-  if(!paced || rec_int == 0) showStats();  // duty cycle shows it in standby
+  if(show) showStats();
 }
 
 void audioTick(){
@@ -629,7 +957,7 @@ double audioOverflow(){
   if(backlog <= bufferSamples) return 0;
   double lost = backlog - bufferSamples;
   audioConsumed += lost;
-  st.droppedSamples += lost;
+  st.droppedSec += lost / audio_srate;
   st.dropWrites++;
   return lost;
 }
@@ -934,17 +1262,33 @@ void showStats(){
   if(stopped) display.println("STOPPED");
   else if(finished) display.println("DONE");
   else if(filling()) display.println("fill");
+  else if(cfg.mode == MODE_SWEEP) display.println("sweep");
   else display.println("logger");
-  display.printf("%.1f/%.1fGB %d%%\n", gb, st.targetGB, (int) (100 * gb / st.targetGB));
-  display.printf("%.2fMB/s max%lums\n", rate, st.maxWriteUs / 1000);
-  display.printf(">50:%lu >100:%lu\n", st.slowCount[0], st.slowCount[1]);
-  display.printf(">250:%lu >600:%lu >1s:%lu\n", st.slowCount[2], st.slowCount[3], st.slowCount[4]);
-  display.printf("W%lu O%lu C%lu R%lu WD%lu", st.writeErrors, st.openErrors, st.closeErrors, st.sdRestarts, st.wdogResets);
-  if(st.wdogResets) display.printf(" %s", stepName[st.lastWdogStep]);
-  display.println();
-  display.printf("Dr%.1fs Op%lu Cl%lu\n", st.droppedSamples / audio_srate, st.maxOpenMs, st.maxCloseMs);
+  if(cfg.mode == MODE_SWEEP && !filling()){
+    // Sweep: seconds of audio dropped at each rate, and the highest rate with none
+    display.printf("%.1f/%.1fGB %d%% R%lu\n", gb, st.targetGB, (int) (100 * gb / st.targetGB), st.rounds);
+    display.printf("Dr %.0fk %.1f %.0fk %.1f\n", sweepRates[0] / 1000, st.swDroppedSec[0], sweepRates[1] / 1000, st.swDroppedSec[1]);
+    display.printf("%.0fk %.1f %.0fk %.1f\n", sweepRates[2] / 1000, st.swDroppedSec[2], sweepRates[3] / 1000, st.swDroppedSec[3]);
+    display.printf("%.0fk %.1f max%lums\n", sweepRates[4] / 1000, st.swDroppedSec[4], st.maxWriteUs / 1000);
+    if(st.swFiles[0] == 0) display.println("Clean to: -");
+    else if(cleanIndex() < 0) display.println("No clean rate");
+    else display.printf("Clean to %.0f kHz\n", sweepRates[cleanIndex()] / 1000);
+    display.printf("W%lu O%lu C%lu R%lu WD%lu", st.writeErrors, st.openErrors, st.closeErrors, st.sdRestarts, st.wdogResets);
+    if(st.wdogResets) display.printf(" %s", stepName[st.lastWdogStep]);
+    display.println();
+  }
+  else{
+    display.printf("%.1f/%.1fGB %d%%\n", gb, st.targetGB, (int) (100 * gb / st.targetGB));
+    display.printf("%.2fMB/s max%lums\n", rate, st.maxWriteUs / 1000);
+    display.printf(">50:%lu >100:%lu\n", st.slowCount[0], st.slowCount[1]);
+    display.printf(">250:%lu >600:%lu >1s:%lu\n", st.slowCount[2], st.slowCount[3], st.slowCount[4]);
+    display.printf("W%lu O%lu C%lu R%lu WD%lu", st.writeErrors, st.openErrors, st.closeErrors, st.sdRestarts, st.wdogResets);
+    if(st.wdogResets) display.printf(" %s", stepName[st.lastWdogStep]);
+    display.println();
+    display.printf("Dr%.1fs Op%lu Cl%lu\n", st.droppedSec, st.maxOpenMs, st.maxCloseMs);
+  }
   if(finished){
-    display.print("Safe to turn off");
+    display.print("Off or SEL for menu");
   }
   else{
     printDuration(display, elapsed);
@@ -967,17 +1311,26 @@ void writeResults(){
   rf.printf("Card: %c%c%c%c%c SN %08lX made %d/%d, %.1f GB, %s, %lu KB clusters\r\n",
     cid.pnm[0], cid.pnm[1], cid.pnm[2], cid.pnm[3], cid.pnm[4], cid.psn,
     cid.mdt_month, 2000 + (cid.mdt_year_high << 4) + cid.mdt_year_low, cardGB, fsName, clusterKB);
-  rf.printf("Settings: rec %lu s, sleep %lu s, %.0f Hz, %d ch, card off in sleeps of %d s or more: %s, fast fill %.0f GB first\r\n",
-    rec_dur, rec_int, audio_srate, NCHAN, SD_SLEEP_SECONDS, sdSleep ? "yes" : "no", fastFillGB);
+  printSettings(rf);
+  rf.printf("\r\n");
   rf.printf("SdFat timeouts: write %u ms, command %u ms\r\n", SD_WRITE_TIMEOUT, SD_CMD_TIMEOUT);
-  rf.printf("Files: %lu of %lu, %lu bytes each, %lu writes of %d bytes per file\r\n", st.filesWritten, st.filesToWrite, fileBytes, writesPerFile, NREC*512);
+  rf.printf("Files: %lu, writes of %d bytes, fast fill for the first %.2f GB\r\n", st.filesWritten, NREC*512, st.fillBytes / 1e9);
   rf.printf("Written: %.2f of %.2f GB in ", st.bytesWritten / 1e9, st.targetGB);
   printDuration(rf, elapsed);
   rf.printf(", %.2f MB/s, %lu sleeps, %lu with the card off\r\n", elapsed ? st.bytesWritten / 1e6 / elapsed : 0, st.sleeps, st.cardSleeps);
   rf.printf("Writes: %lu, max %lu ms at %.2f GB\r\n", st.writeCount, st.maxWriteUs / 1000, st.maxWriteGB);
   for(int i = 0; i < NSLOW; i++) rf.printf("  over %u ms: %lu\r\n", slowMs[i], st.slowCount[i]);
   rf.printf("Max open %lu ms, max close %lu ms\r\n", st.maxOpenMs, st.maxCloseMs);
-  rf.printf("Audio dropped (estimate, logger timing only): %.1f s over %lu writes\r\n", st.droppedSamples / audio_srate, st.dropWrites);
+  rf.printf("Audio dropped (estimate, not counted in the fast fill): %.1f s over %lu writes\r\n", st.droppedSec, st.dropWrites);
+  if(cfg.mode == MODE_SWEEP){
+    rf.printf("\r\nSweep: %lu rounds\r\nkHz,files,files_with_drops,dropped_s,max_write_ms\r\n", st.rounds);
+    for(int i = 0; i < NSWEEP; i++){
+      rf.printf("%.0f,%lu,%lu,%.3f,%lu\r\n", sweepRates[i] / 1000, st.swFiles[i], st.swDropFiles[i], st.swDroppedSec[i], st.swMaxMs[i]);
+    }
+    rf.printf("Highest rate with no drops, and none at any lower rate: ");
+    printCleanRate(rf, cleanIndex());
+    rf.printf("\r\n\r\n");
+  }
   rf.printf("Errors: write %lu, open %lu, close %lu\r\n", st.writeErrors, st.openErrors, st.closeErrors);
   rf.printf("Restarts: %lu after card errors, %lu by the watchdog, %lu other\r\n", st.sdRestarts, st.wdogResets, st.otherResets);
   if(st.nRestarts){
