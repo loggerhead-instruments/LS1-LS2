@@ -41,12 +41,12 @@
 // Two modes:
 // - Logger: one sample rate, file length and sleep, as a deployment.
 // - Sweep: finds the highest sample rate the card records without dropping audio. Each round
-//   steps through 48, 96, 200, 250 and 300 kHz. At each rate it writes two 60 s files one
-//   after the other at recording speed (the second opens while audio keeps arriving, as in
+//   steps through 48, 96, 200, 250 and 300 kHz. At each rate it writes five 60 s files one
+//   after the other at recording speed (each opens while audio keeps arriving, as in
 //   continuous recording), then waits 10 s with the audio stopped before the next rate. The
 //   rounds repeat until the run ends. Dropped audio is counted for each rate; the "clean"
 //   rate is the highest one with no drops in any round and none at any lower rate. The
-//   counts are saved and the display updated between rates, not between the two files.
+//   counts are saved and the display updated between rates, not between the files at a rate.
 //   File names step 300 s per file, so a day folder holds 288 files as in a deployment.
 //
 // Filling a 1 TB card at recording speed takes as long as a deployment. To reach the
@@ -74,7 +74,7 @@
 // Chosen on the display before each run and kept in EEPROM. Each setting is a position in
 // one of these lists; cfgDefault is what a board starts with the first time.
 #define MODE_LOGGER 0  // one sample rate, as a deployment
-#define MODE_SWEEP 1   // two short files at each sweep rate, round robin
+#define MODE_SWEEP 1   // a few short files at each sweep rate, round robin
 #define NRATES 9
 const float rateList[NRATES] = {8000, 16000, 32000, 44100, 48000, 96000, 200000, 250000, 300000};  // as the logger
 #define NDUR 3
@@ -101,7 +101,7 @@ Config cfg;
 // Sweep mode
 #define NSWEEP 5
 const float sweepRates[NSWEEP] = {48000, 96000, 200000, 250000, 300000};
-#define SWEEP_FILES 2          // files at each rate, written one after the other
+#define SWEEP_FILES 5          // files at each rate, written one after the other
 #define SWEEP_DUR 60           // file length (s)
 #define SWEEP_GAP_MS 10000     // audio stopped for this long before each rate
 #define SWEEP_NAME_STEP 300    // file names step this many seconds: 288 files in a day folder
@@ -730,7 +730,7 @@ void runMenu(){
 
 //*********** Sweep ***********
 // One file of the round. Before the first file at each rate the audio is stopped for
-// SWEEP_GAP_MS, so the buffer starts empty; the second follows the first as in continuous
+// SWEEP_GAP_MS, so the buffer starts empty; the others follow it as in continuous
 // recording. Counts are saved and shown after the last file at a rate.
 void sweepFile(){
   int ir = st.swStep / SWEEP_FILES;
@@ -806,7 +806,7 @@ char *fileName(time_t when){
 // One file, as FileInit(), continueRecording() and the file close do it.
 // paced: each write waits until that much audio would have arrived.
 // housekeeping: check the twentieth, save the counts and (when the logger would) update the
-// display after the file. The sweep leaves these until both files at a rate are written.
+// display after the file. The sweep leaves these until all the files at a rate are written.
 void writeFile(boolean paced, boolean housekeeping){
   lastFileWritten = false;
   // a folder for each day, as FileInit()
